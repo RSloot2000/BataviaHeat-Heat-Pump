@@ -875,6 +875,12 @@ COILS: dict[int, dict] = {
         # Using state_bit ensures correct reading of only the power bit.
         "state_register": {"type": "holding", "address": 912},
         "state_bit": 0,
+        # Cloud control address used instead of the coils when the entry is
+        # cloud-only (coils 1024/1025 are not exposed via the EcoHome API).
+        # getDeviceDetailV3 top-level switchAddress — the same device-power
+        # address the climate entity already uses (CLOUD_CTRL_ADDRESSES
+        # ["power"]). Verified by user all2art (issue #8, 2026-11-29).
+        "cloud_switch": 1017,
         # On the Newntide R290 the unit power command is coils 0/1, and
         # 1024/1025 are the Zone A on/off command coils (BP-MODBUS doc
         # "User Operation Commands"). Bit 0 of 912 there is the Zone A

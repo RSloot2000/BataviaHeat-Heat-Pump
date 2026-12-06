@@ -7,6 +7,7 @@ from typing import Any
 from homeassistant.components.switch import SwitchEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 
@@ -62,7 +63,60 @@ async def async_setup_entry(
             if parent := entities.get(parent_addr):
                 entity.set_parent(parent)
 
+    _migrate_unique_ids(hass, entry, entities)
+
     async_add_entities(entities.values())
+
+
+def _migrate_unique_ids(
+    hass: HomeAssistant,
+    entry: ConfigEntry,
+    entities: dict[int, BataviaHeatSwitch],
+) -> None:
+    """Keep entity IDs stable when a switch's registry key changes.
+
+    A cloud-only coil switch is keyed by its cloud control address (unique_id
+    "<entry_id>_cloud_<addr>") instead of the Modbus coil
+    ("<entry_id>_coil_<addr>"), so a setup change — e.g. cloud-only unit
+    power gaining a cloud address in 0.7.1 (issue #8), or an entry switching
+    between cloud-only and Modbus — would register a *new* entity and orphan
+    the old one. Re-point the orphaned registry entry at the new unique ID so
+    the entity keeps its entity_id, and with it automations, dashboards, area
+    assignments and restored state.
+    """
+    registry = er.async_get(hass)
+    reg_entries = list(registry.entities.values())
+    for addr, entity in entities.items():
+        new_uid = entity.unique_id
+        cloud_addr = COILS[addr].get("cloud_switch")
+        # The alternative key scheme for this same logical switch.
+        if new_uid == f"{entry.entry_id}_coil_{addr}":
+            old_uid = (
+                f"{entry.entry_id}_cloud_{cloud_addr}" if cloud_addr else None
+            )
+        else:
+            old_uid = f"{entry.entry_id}_coil_{addr}"
+        if not old_uid or old_uid == new_uid:
+            continue
+        if any(e.unique_id == new_uid for e in reg_entries):
+            continue  # already registered under the new key — nothing to adopt
+        old_entry = next(
+            (
+                e
+                for e in reg_entries
+                if e.config_entry_id == entry.entry_id and e.unique_id == old_uid
+            ),
+            None,
+        )
+        if old_entry is None:
+            continue
+        _LOGGER.debug(
+            "Adopting registry entry %s (%s -> %s) to keep its entity_id",
+            old_entry.entity_id,
+            old_uid,
+            new_uid,
+        )
+        registry.async_update_entity(old_entry.entity_id, new_unique_id=new_uid)
 
 
 class BataviaHeatSwitch(RestoreEntity, BataviaHeatEntity, SwitchEntity):
