@@ -276,8 +276,11 @@ class BataviaHeatCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             update_interval=timedelta(seconds=scan_secs),
         )
         self.config_entry = entry
-        self._slave_id = entry.options.get(
-            CONF_SLAVE_ID, entry.data.get(CONF_SLAVE_ID, 1)
+        # int(): entry data saved via the options flow before the NumberSelector
+        # float fix may hold 502.0 / 1.0 floats, which pymodbus rejects with
+        # "Int or String expected".
+        self._slave_id = int(
+            entry.options.get(CONF_SLAVE_ID, entry.data.get(CONF_SLAVE_ID, 1))
         )
         # Register-map variant: which hardware's address layout to read. Defaults
         # to the base "batavia" map; "newntide" remaps the five failing low-
@@ -351,10 +354,10 @@ class BataviaHeatCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
         if modbus_type == CONNECTION_SERIAL:
             self._serial_port = _opt(CONF_SERIAL_PORT, "")
-            self._baudrate = _opt(CONF_BAUDRATE, DEFAULT_BAUDRATE)
+            self._baudrate = int(_opt(CONF_BAUDRATE, DEFAULT_BAUDRATE))
         elif modbus_type in (CONNECTION_TCP, CONNECTION_ESP32):
             self._host = _opt(CONF_HOST, "")
-            self._tcp_port = _opt(CONF_TCP_PORT, 502)
+            self._tcp_port = int(_opt(CONF_TCP_PORT, 502))
 
     @property
     def register_map(self) -> str:

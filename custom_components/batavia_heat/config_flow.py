@@ -661,10 +661,13 @@ class BataviaHeatOptionsFlow(OptionsFlow):
             )
             self._modbus_details = {
                 CONF_HOST: user_input.get(CONF_HOST, ""),
-                CONF_TCP_PORT: user_input.get(CONF_TCP_PORT, DEFAULT_TCP_PORT),
-                CONF_SLAVE_ID: user_input.get(CONF_SLAVE_ID, DEFAULT_SLAVE_ID),
+                # NumberSelector yields floats (e.g. 502.0); pymodbus/socket
+                # demand ints, so normalise here or every read fails with
+                # "Int or String expected" (unavailable Modbus entities).
+                CONF_TCP_PORT: int(user_input.get(CONF_TCP_PORT, DEFAULT_TCP_PORT)),
+                CONF_SLAVE_ID: int(user_input.get(CONF_SLAVE_ID, DEFAULT_SLAVE_ID)),
                 CONF_SERIAL_PORT: user_input.get(CONF_SERIAL_PORT, ""),
-                CONF_BAUDRATE: user_input.get(CONF_BAUDRATE, DEFAULT_BAUDRATE),
+                CONF_BAUDRATE: int(user_input.get(CONF_BAUDRATE, DEFAULT_BAUDRATE)),
             }
             self._num_outdoor_units = user_input.get(
                 CONF_NUM_OUTDOOR_UNITS, self._num_outdoor_units
@@ -843,6 +846,9 @@ _MODBUS_DETAIL_KEYS = (
     CONF_BAUDRATE,
 )
 
+# Keys that must reach pymodbus as plain ints.
+_MODBUS_INT_KEYS = frozenset({CONF_TCP_PORT, CONF_SLAVE_ID, CONF_BAUDRATE})
+
 
 def _strip_modbus_fields(data: dict[str, Any]) -> None:
     """Drop Modbus transport details from a data dict."""
@@ -853,11 +859,21 @@ def _strip_modbus_fields(data: dict[str, Any]) -> None:
 def _apply_modbus_details(
     data: dict[str, Any], modbus_type: str, details: Mapping[str, Any]
 ) -> None:
-    """Store the Modbus transport + its connection details in a data dict."""
+    """Store the Modbus transport + its connection details in a data dict.
+
+    Numeric keys are normalised to int: options saved before the NumberSelector
+    float fix (or by other tooling) may hold floats like 502.0, which break
+    pymodbus connections.
+    """
     data[CONF_MODBUS_CONNECTION_TYPE] = modbus_type
     for key in _MODBUS_DETAIL_KEYS:
-        if key in details:
-            data[key] = details[key]
+        if key not in details:
+            continue
+        value = details[key]
+        if key in _MODBUS_INT_KEYS and isinstance(value, (int, float)) and not isinstance(value, bool):
+            data[key] = int(value)
+        else:
+            data[key] = value
 
 
 def _to_cloud(base: Mapping[str, Any]) -> dict[str, Any]:
