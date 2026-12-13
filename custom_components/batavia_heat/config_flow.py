@@ -70,6 +70,7 @@ CONF_INIT_ACTION = "init_action"
 INIT_ACTION_EDIT = "edit"
 INIT_ACTION_ADD_CLOUD = "add_cloud"
 INIT_ACTION_ADD_MODBUS = "add_modbus"
+INIT_ACTION_UPDATE_CLOUD = "update_cloud"
 # Human-readable label for each connection mode, shown on the init screen.
 _MODE_LABELS = {
     CONNECTION_MODE_CLOUD: "Cloud",
@@ -547,6 +548,9 @@ class BataviaHeatOptionsFlow(OptionsFlow):
         # Pending state carried across the multi-step flow (cloud login is only
         # needed when a Modbus-only entry adds cloud credentials).
         self._mode: str = _current_mode(config_entry)
+        # True while the options flow re-authenticates an existing cloud setup
+        # ("Update EcoHome credentials" action) instead of adding a new one.
+        self._update_cloud: bool = False
         # Number of outdoor units; default from the entry so editing an existing
         # entry keeps its cascade/single setting. "1" = single, "2" = cascade.
         self._num_outdoor_units: str = config_entry.options.get(
@@ -561,11 +565,11 @@ class BataviaHeatOptionsFlow(OptionsFlow):
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Step 1: choose what to do — edit the current setup or add a transport.
+        """Step 1: choose what to do — edit, refresh credentials, add a transport.
 
-        Lands on the entry's current configuration. A single action lets the user
-        add the complementary transport (cloud or Modbus) without re-classifying
-        the whole entry.
+        Lands on the entry's current configuration. Actions let the user add the
+        complementary transport (cloud or Modbus) or update the EcoHome
+        credentials of a cloud-enabled entry without re-classifying the setup.
         """
         entry = self._config_entry
         self._mode = _current_mode(entry)
@@ -591,6 +595,21 @@ class BataviaHeatOptionsFlow(OptionsFlow):
                 self._modbus_type = CONNECTION_TCP
                 self._modbus_details = {}
                 return await self.async_step_details()
+            if action == INIT_ACTION_UPDATE_CLOUD:
+                # Re-authenticate an existing cloud connection without changing
+                # the transport (cloud stays preferred; any added Modbus side is
+                # preserved so it is not dropped on save).
+                self._update_cloud = True
+                if self._mode == CONNECTION_MODE_BOTH:
+                    self._modbus_type = (
+                        _effective_modbus_type(entry) or CONNECTION_TCP
+                    )
+                    self._modbus_details = {
+                        k: entry.data[k]
+                        for k in _MODBUS_DETAIL_KEYS
+                        if k in entry.data
+                    }
+                return await self.async_step_cloud_login()
 
         actions = [
             SelectOptionDict(
@@ -598,6 +617,14 @@ class BataviaHeatOptionsFlow(OptionsFlow):
                 label=f"Edit {_MODE_LABELS.get(self._mode, self._mode)} settings",
             )
         ]
+        # Offer a credential refresh on every path that has an EcoHome connection.
+        if self._mode in (CONNECTION_MODE_CLOUD, CONNECTION_MODE_BOTH):
+            actions.append(
+                SelectOptionDict(
+                    value=INIT_ACTION_UPDATE_CLOUD,
+                    label="Update EcoHome credentials",
+                )
+            )
         # Only offer to add a transport when it is absent. "Both" already has
         # both, so it only shows the edit action.
         if self._mode == CONNECTION_MODE_MODBUS:
@@ -674,7 +701,7 @@ class BataviaHeatOptionsFlow(OptionsFlow):
     async def async_step_cloud_login(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """One-time cloud login when a Modbus-only entry adds the cloud path."""
+        """EcoHome re-authentication when adding or updating the cloud path."""
         errors: dict[str, str] = {}
 
         if user_input is not None:
@@ -692,23 +719,38 @@ class BataviaHeatOptionsFlow(OptionsFlow):
             else:
                 if not devices:
                     errors["base"] = "no_devices"
-                elif len(devices) == 1:
-                    dev = devices[0]
-                    self._cloud_creds.update({
-                        CONF_CLOUD_USERNAME: username,
-                        CONF_CLOUD_PASSWORD_HASH: password_hash,
-                        CONF_CLOUD_DEVICE_CODE: dev["device_code"],
-                        CONF_CLOUD_DEVICE_NAME: (
-                            dev.get("device_nick_name") or dev.get("device_name") or dev["device_code"]
-                        ),
-                    })
-                    return await self._finalize(self._config_entry)
-                self._cloud_devices = devices
-                return await self.async_step_cloud_device()
+                else:
+                    self._cloud_creds[CONF_CLOUD_USERNAME] = username
+                    self._cloud_creds[CONF_CLOUD_PASSWORD_HASH] = password_hash
+                    configured_code = (
+                        self._config_entry.data.get(CONF_CLOUD_DEVICE_CODE)
+                        if self._update_cloud
+                        else None
+                    )
+                    dev = _resolve_cloud_device(devices, configured_code)
+                    if dev is not None:
+                        self._cloud_creds.update({
+                            CONF_CLOUD_DEVICE_CODE: dev["device_code"],
+                            CONF_CLOUD_DEVICE_NAME: _cloud_device_label(dev),
+                        })
+                        return await self._finalize(self._config_entry)
+                    self._cloud_devices = devices
+                    return await self.async_step_cloud_device()
 
+        username_key: Any = vol.Required("username")
+        if self._update_cloud:
+            # Pre-fill the stored account so only the (new) password is typed.
+            username_key = vol.Required(
+                "username",
+                description={
+                    "suggested_value": self._config_entry.data.get(
+                        CONF_CLOUD_USERNAME, ""
+                    )
+                },
+            )
         data_schema = vol.Schema(
             {
-                vol.Required("username"): str,
+                username_key: str,
                 vol.Required("password"): str,
             }
         )
@@ -862,6 +904,27 @@ def _effective_modbus_type(entry: ConfigEntry) -> str | None:
             return None
         return entry.data.get(CONF_MODBUS_CONNECTION_TYPE, CONNECTION_TCP)
     return ctype
+
+
+def _cloud_device_label(dev: Mapping[str, Any]) -> str:
+    """Best human-readable name for a cloud device dict."""
+    return dev.get("device_nick_name") or dev.get("device_name") or dev["device_code"]
+
+
+def _resolve_cloud_device(
+    devices: list[dict[str, Any]], configured_code: str | None
+) -> dict[str, Any] | None:
+    """Pick the cloud device an entry keeps after (re-)authentication.
+
+    The device whose code matches ``configured_code`` wins — refreshing the
+    EcoHome credentials must not shuffle the device selection. Otherwise the
+    only device is auto-selected when the account has exactly one. None means
+    several devices were found and the user must choose.
+    """
+    dev = next((d for d in devices if d["device_code"] == configured_code), None)
+    if dev is None and len(devices) == 1:
+        dev = devices[0]
+    return dev
 
 
 def _current(entry: ConfigEntry | None, key: str, default: Any) -> Any:

@@ -97,7 +97,7 @@
     "step": {
       "init": {
         "title": "BataviaHeat R290 Options",
-        "description": "Choose what to change: edit the current connection settings, or add the transport that is missing (cloud or Modbus).",
+        "description": "Choose what to change: edit the current connection settings, refresh your EcoHome cloud credentials, or add the transport that is missing (cloud or Modbus).",
         "data": {
           "init_action": "What do you want to do?"
         }
